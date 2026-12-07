@@ -9,7 +9,6 @@ jobs:
     # Swift/C++ span-interop bug worked around (see the "Apply the Swift/C++ span workaround
     # patch" step below) rather than routed around via an older runner image.
     runs-on: macos-latest
-    timeout-minutes: 360
     steps:
       - name: Check out this repo (workflow + patch)
         uses: actions/checkout@v6
