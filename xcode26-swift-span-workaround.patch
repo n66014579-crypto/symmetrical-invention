@@ -1,0 +1,50 @@
+diff --git a/Source/WebKit/UIProcess/WebBackForwardListSwiftUtilities.h b/Source/WebKit/UIProcess/WebBackForwardListSwiftUtilities.h
+index 159009f9cf..9723a0c856 100644
+--- a/Source/WebKit/UIProcess/WebBackForwardListSwiftUtilities.h
++++ b/Source/WebKit/UIProcess/WebBackForwardListSwiftUtilities.h
+@@ -44,6 +44,12 @@
+ // Workaround for rdar://162358154. StdlibExtras.swift uses this even without BACK_FORWARD_LIST_SWIFT.
+ using SpanConstChar = std::span<const char>;
+ 
++// Workaround for rdar://193716908, same shape as SpanConstChar above: WKSharingServicePickerDelegate.swift
++// uses this even without BACK_FORWARD_LIST_SWIFT. Swift's automatic Span<UInt8> -> std::span<const uint8_t>
++// bridging is what's broken there; constructing this aliased type directly from an UnsafeBufferPointer
++// (as SpanConstChar already does above) sidesteps that specific conversion path.
++using SpanConstUInt8 = std::span<const uint8_t>;
++
+ #if ENABLE(BACK_FORWARD_LIST_SWIFT)
+ 
+ // Workaround for rdar://162357139
+diff --git a/Source/WebKit/UIProcess/mac/WKSharingServicePickerDelegate.swift b/Source/WebKit/UIProcess/mac/WKSharingServicePickerDelegate.swift
+index a81e7e2f25..9bece40875 100644
+--- a/Source/WebKit/UIProcess/mac/WKSharingServicePickerDelegate.swift
++++ b/Source/WebKit/UIProcess/mac/WKSharingServicePickerDelegate.swift
+@@ -151,9 +151,26 @@ extension WKSharingServicePickerDelegate {
+         }
+ 
+         // FIXME: Pass `data.span` directly once rdar://193716908 is fixed. Swift rejects a span of a `let` that's
+-        // initialized later, as `data` is above.
++        // initialized later, as `data` is above. Also working around a second, related issue here: Swift's
++        // automatic Span<UInt8> -> std::span<const uint8_t> bridging fails to compile outright on current
++        // toolchains ("cannot convert value of type 'Span<UInt8>' to expected argument type 'std.__1.span<...>'").
++        // Building the span from an UnsafeBufferPointer via the SpanConstUInt8 alias instead (same workaround
++        // shape StdlibExtras.swift already uses for SpanConstChar) avoids that broken conversion path entirely.
+         let pasteboardData = data
+-        page.replaceSelectionWithPasteboardData(pasteboardTypes, pasteboardData.span)
++        #if compiler(>=6.5)
++        unsafe pasteboardData.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
++            let byteBuffer = rawBuffer.bindMemory(to: UInt8.self)
++            // swift-format-ignore: NeverForceUnwrap
++            let cppSpan = unsafe SpanConstUInt8(unsafe byteBuffer.baseAddress!, byteBuffer.count)
++            unsafe page.replaceSelectionWithPasteboardData(pasteboardTypes, cppSpan)
++        }
++        #else
++        unsafe pasteboardData.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
++            let byteBuffer = rawBuffer.bindMemory(to: UInt8.self)
++            let cppSpan = unsafe SpanConstUInt8(unsafe byteBuffer.baseAddress!, byteBuffer.count)
++            unsafe page.replaceSelectionWithPasteboardData(pasteboardTypes, cppSpan)
++        }
++        #endif
+     }
+ 
+     @objc(sharingService:sourceWindowForShareItems:sharingContentScope:)
