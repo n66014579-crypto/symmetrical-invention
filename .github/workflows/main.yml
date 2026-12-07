@@ -1,0 +1,110 @@
+name: webauthn-related-origins-redirect-poc
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    # Back on macos-latest (macos-26) per explicit request -- this needs the Xcode 26.x
+    # Swift/C++ span-interop bug worked around (see the "Apply the Swift/C++ span workaround
+    # patch" step below) rather than routed around via an older runner image.
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out this repo (workflow + patch)
+        uses: actions/checkout@v6
+        with:
+          path: poc-repo
+
+      - name: Resize APFS container to reclaim full disk (if needed)
+        run: |
+          set -o pipefail
+          disk=$(diskutil info / | awk '/Device Node/ {print $NF}')
+          container=$(diskutil list "$disk" | awk '/Container/ {print $NF; exit}')
+          # On some runner images the container is already sized to the full physical disk,
+          # in which case resizeContainer correctly refuses with -69743 ("new size must be
+          # different than existing size") -- that's not a real failure, there's just nothing
+          # to reclaim, so don't let it fail the job.
+          sudo diskutil apfs resizeContainer "$container" 0 2>&1 | tee /tmp/log-00-resize.txt || echo "Resize no-op or unsupported on this runner image -- continuing." | tee -a /tmp/log-00-resize.txt
+          df -h / 2>&1 | tee -a /tmp/log-00-resize.txt
+
+      - name: Free additional disk space
+        run: |
+          set -o pipefail
+          sudo rm -rf /Users/runner/Library/Android "$ANDROID_HOME" /usr/local/share/android-sdk 2>&1 | tee /tmp/log-01-cleanup.txt || true
+          df -h / 2>&1 | tee -a /tmp/log-01-cleanup.txt
+
+      - name: Shallow clone WebKit
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/WebKit/WebKit.git webkit 2>&1 | tee /tmp/log-02-clone.txt
+          cd webkit && git log -1 2>&1 | tee -a /tmp/log-02-clone.txt
+
+      - name: Apply the PoC patch
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          git apply --verbose ../poc-repo/webauthn-related-origins-redirect.patch 2>&1 | tee /tmp/log-03-apply-patch.txt
+          git diff --stat 2>&1 | tee -a /tmp/log-03-apply-patch.txt
+
+      - name: Apply the Swift/C++ span workaround patch (unrelated to the PoC itself)
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          # This second patch has nothing to do with the security finding -- it works around a
+          # separate, pre-existing WebKit/Xcode-26.x issue so the build can complete at all on
+          # macos-latest. Source/WebKit/UIProcess/mac/WKSharingServicePickerDelegate.swift:156 tries
+          # to pass a Swift `Span<UInt8>` directly to a C++ function taking `std::span<const uint8_t>`;
+          # that specific implicit conversion fails to compile on current Xcode (WebKit's own FIXME
+          # right above that line cites an open, unresolved Apple radar, rdar://193716908, for this
+          # exact issue). The fix mirrors an already-established pattern in the same codebase
+          # (SpanConstChar in WebBackForwardListSwiftUtilities.h, used by StdlibExtras.swift for an
+          # unrelated rdar workaround): add a plain `using SpanConstUInt8 = std::span<const uint8_t>;`
+          # alias, and construct it explicitly from an UnsafeBufferPointer instead of relying on the
+          # broken Span->std::span bridging path.
+          git apply --verbose ../poc-repo/xcode26-swift-span-workaround.patch 2>&1 | tee /tmp/log-03b-apply-span-workaround.txt
+          git diff --stat 2>&1 | tee -a /tmp/log-03b-apply-span-workaround.txt
+
+      - name: Build WebKit (release, "Everything up to WebKit" scheme)
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          # NOT --only-webkit: that scheme builds only the WebKit project itself, skipping WTF as a
+          # prerequisite -- WebKit's own "Generate Unified Sources" script phase needs a script that
+          # only gets copied into the shared build-products dir by WTF's own build, so --only-webkit
+          # fails fresh with "can't open file .../usr/local/include/wtf/Scripts/generate-unified-source-bundles.py".
+          # "Everything up to WebKit" (an actual Xcode scheme, passed via --only=) builds WTF, bmalloc,
+          # JavaScriptCore, ANGLE, WebGPU, WebCore, WebInspectorUI, WebKitLegacy, and WebKit -- it does
+          # also end up building Source/ThirdParty/libwebrtc in practice (confirmed from a real run's
+          # log, despite no explicit Xcode project dependency on it anywhere in the tree -- likely an
+          # implicit-dependency resolution on its weakly-linked (-weak-lwebrtc) product reference).
+          #
+          # Keeping this suppression from an earlier macos-15 attempt as a harmless safety net -- it
+          # was needed there for a separate ANGLE thread-safety-attribute/clang incompatibility
+          # (Source/ThirdParty/ANGLE/src/common/SimpleMutex.h), unrelated to the Swift issue above and
+          # unrelated to this patch; it may or may not be needed on macos-latest's Xcode, but doesn't
+          # hurt to leave in regardless of which toolchain ends up building this.
+          Tools/Scripts/build-webkit --release --only="Everything up to WebKit" 'WARNING_CFLAGS=$(inherited) -Wno-thread-safety -Wno-thread-safety-analysis -Wno-thread-safety-attributes' 2>&1 | tee /tmp/log-04-build-webkit.txt
+
+      - name: Build API tests (release)
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          Tools/Scripts/build-api-tests --release 2>&1 | tee /tmp/log-05-build-api-tests.txt
+
+      - name: Run the new PoC test only
+        working-directory: webkit
+        run: |
+          set -o pipefail
+          Tools/Scripts/run-api-tests --release --webkit-only --no-timeout "WebAuthnRelatedOriginsFetch.*" 2>&1 | tee /tmp/log-06-run-tests.txt
+          echo "---"
+          echo "If the line above starting \"[  FAILED  ]\" mentions RedirectToDifferentHostIsNotFollowed,"
+          echo "look for the VULNERABLE: message in this same log -- that is the proof."
+
+      - name: Upload diagnostic logs (always, even on failure)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-logs
+          path: /tmp/log-*.txt
+          if-no-files-found: warn
